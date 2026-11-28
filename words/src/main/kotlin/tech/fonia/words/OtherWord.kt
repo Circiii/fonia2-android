@@ -1,23 +1,25 @@
 package tech.fonia.words
 
-import kotlin.math.max
 import kotlin.math.min
 
 /**
- * "Was another word said?" for a one-word take, from what the Romanian recogniser heard. The sound judge praised a
- * different word when its alignment happened to fit („val” said for „pară”); the recogniser
- * knows words, so it can refuse that.
+ * "Was the asked word heard?" for a one-word take, from what the Romanian recogniser heard. The sound checks alone
+ * praised a cough (its burst passes the S check as a hiss), a hum („mmm” passes for an L) and another word whose
+ * alignment happened to fit („casă” for „suc”). So a one-word take is judged only when the recogniser heard the word
+ * asked. Port of iOS `RoAskedWord` (FoniaPhones/RoWordsCheck.swift), same thresholds.
  *
- * It never judges the practised sound: the letters of the target sound are free (a child who says „lac” for „rac” said
- * the right word with the wrong R, and that is the sound judge's business). Only when the rest of the word differs in
- * at least two letters, and the recogniser is sure of what it heard, is the take another word. Pure.
+ * It never judges the practised sound: the letters of the target sound are free, so a child who says „tuc” for „suc”
+ * or „lac” for „rac” said the asked word, and how the sound came out is the sound judge's business. Pure.
  */
 object OtherWord {
-    /** Under this certainty the recogniser's word is not trusted and nothing is refused. */
-    const val MIN_CONFIDENCE = 0.6
+    /** Under this certainty what the recogniser wrote is not trusted as the word. The recorded „ger” came back at 0.47. */
+    const val MIN_CONFIDENCE = 0.4
 
-    /** Letters outside the target sound that must differ before the take counts as another word. */
-    const val MIN_EDITS = 2
+    /**
+     * Under this certainty a scrap the recogniser wrote is not a word at all. Measured on ESC-50 coughs, whose only
+     * scrap came back at 0.13, and on the app's recorded words, the least sure of them at 0.59.
+     */
+    const val NOISE_CONFIDENCE = 0.3
 
     /** The letters of [asked] that spell the practised sound ([sound]: s, ș, z, j, ț, ce, ge, r, l). */
     internal fun targetAt(asked: String, sound: String): BooleanArray {
@@ -34,6 +36,17 @@ object OtherWord {
         return free
     }
 
+    /**
+     * The letters a child or the recogniser puts in place of the practised sound: a hiss for a hiss („tuc”, „șuc” for
+     * „suc”), L, I or a throat sound for R, I or U for L. Any other letter there is another word („nu” is not „suc”).
+     */
+    internal fun substitutes(sound: String): Set<Char> = when (sound) {
+        "r" -> "rlidghvju"
+        "l" -> "lirdun"
+        "ce", "ge" -> "cgțtdsșzj"
+        else -> "szțșjtdcfgh"
+    }.toSet()
+
     /** Lowercase letters only; vowels without their marks (the recogniser mixes ă/a and â/î), consonants as they are. */
     internal fun fold(text: String): String = buildString {
         for (c in text.lowercase()) {
@@ -48,22 +61,23 @@ object OtherWord {
     }
 
     /**
-     * Letter edits between [asked] and [heard] with the target sound's letters free: replacing or dropping a free
-     * letter costs nothing, and one extra letter next to it (a sound said in two, „țs”) costs nothing either. With
-     * [within], letters heard before or after the word are free too: „steastea” holds „stea”, „zdrață” holds „rață”.
+     * Letter edits between [asked] and [heard] with the target sound's letters free: dropping a free letter, or putting
+     * one of [allowed] in its place, costs nothing; every letter heard that was not asked costs one. With [within],
+     * letters heard before or after the word cost nothing: the edits of the word's best place inside [heard]
+     * („steastea” holds „stea”).
      */
-    internal fun edits(asked: String, free: BooleanArray, heard: String, within: Boolean = false): Int {
+    internal fun edits(asked: String, free: BooleanArray, allowed: Set<Char>, heard: String, within: Boolean = false): Int {
         val n = asked.length
         val m = heard.length
+        if (n == 0) return if (within) 0 else m
         var prev = IntArray(m + 1) { if (within) 0 else it }
         for (i in 1..n) {
+            val cost = if (free[i - 1]) 0 else 1
             val cur = IntArray(m + 1)
-            cur[0] = prev[0] + if (free[i - 1]) 0 else 1
+            cur[0] = prev[0] + cost
             for (j in 1..m) {
-                val sub = prev[j - 1] + if (asked[i - 1] == heard[j - 1] || free[i - 1]) 0 else 1
-                val del = prev[j] + if (free[i - 1]) 0 else 1
-                val ins = cur[j - 1] + if (free[i - 1]) 0 else 1
-                cur[j] = min(sub, min(del, ins))
+                val same = asked[i - 1] == heard[j - 1] || (free[i - 1] && heard[j - 1] in allowed)
+                cur[j] = min(prev[j - 1] + if (same) 0 else 1, min(prev[j] + cost, cur[j - 1] + 1))
             }
             prev = cur
         }
@@ -71,24 +85,40 @@ object OtherWord {
     }
 
     /**
-     * True when [heard] is, with certainty, not the word [asked] (the practised [sound] aside). False whenever the
-     * recogniser heard nothing, is unsure, or the difference is small.
+     * A CE or GE said hard is written „che”, „ghe”: for those sounds the H is the sound said another way, not a letter
+     * more („gher” for „ger”).
      */
-    fun isOther(asked: String, sound: String, heard: Heard): Boolean {
+    internal fun hardened(heard: String, sound: String): String {
+        if (sound != "ce" && sound != "ge") return heard
+        return buildString {
+            for (i in heard.indices) {
+                val afterHard = heard[i] == 'h' && i > 0 && (heard[i - 1] == 'c' || heard[i - 1] == 'g')
+                if (!afterHard) append(heard[i])
+            }
+        }
+    }
+
+    /**
+     * True when the recogniser heard no word in the take: nothing written, or a scrap it was not sure of. What a cough,
+     * a clap or a breath leaves: 72 of 80 ESC-50 coughs came back with nothing written.
+     */
+    fun heardNoWord(heard: Heard): Boolean = heard.words.isEmpty() || heard.confidence < NOISE_CONFIDENCE
+
+    /**
+     * True when [heard] holds the word [asked], the practised [sound] aside: the word itself, with more around it (a
+     * false start, the word twice), or off by one letter in three (the recogniser drops and adds letters on a short
+     * take). Measured on iOS on the app's 175 words, recorded and synthetic: 94-97 % of them heard, 2 % of other words
+     * and 3 % of hums and fillers („mmm”, „nu știu”) taken for them.
+     */
+    fun heardAsked(asked: String, sound: String, heard: Heard): Boolean {
         val a = fold(asked)
-        if (a.length < 2 || heard.words.isEmpty() || heard.confidence < MIN_CONFIDENCE) return false
+        if (a.isEmpty() || heard.words.isEmpty() || heard.confidence < MIN_CONFIDENCE) return false
         val free = targetAt(a, sound)
-        val whole = fold(heard.text)
-        if (whole.isEmpty()) return false
-        // The closest of: everything heard as one word, or any single heard word (a breath or an "ă" beside it).
-        val pieces = listOf(whole) + heard.words.map { fold(it.text) }
-        // The word said whole inside a piece (said twice, or with a sound before it) is the word.
-        if (pieces.any { edits(a, free, it, within = true) == 0 }) return false
-        val (best, closest) = pieces.map { edits(a, free, it) to it }.minBy { it.first }
-        // A scrap of two letters or less, half the word at most („ri” for „sare”), is the recogniser losing the word,
-        // not another word. A whole short word („casă” for „păsărică”) is still another word.
-        if (closest.length <= 2 && 2 * closest.length <= a.length) return false
-        val fixed = free.count { !it }
-        return best >= max(MIN_EDITS, (fixed + 1) / 2)
+        val allowed = substitutes(sound)
+        // Everything heard as one word, and each heard word on its own (a breath or an "ă" beside it).
+        val pieces = (listOf(heard.text) + heard.words.map { it.text }).map { hardened(fold(it), sound) }.filter { it.isNotEmpty() }
+        if (pieces.any { edits(a, free, allowed, it, within = true) == 0 }) return true
+        val closest = pieces.minOfOrNull { edits(a, free, allowed, it) } ?: return false
+        return closest <= a.length / 3
     }
 }

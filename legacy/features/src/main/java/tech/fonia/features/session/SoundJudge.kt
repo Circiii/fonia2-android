@@ -45,6 +45,8 @@ import tech.fonia.model.ErrorKind
 import tech.fonia.model.SoundId
 import tech.fonia.model.Verdict
 import tech.fonia.store.Attempt
+import tech.fonia.words.Heard
+import tech.fonia.words.OtherWord
 import tech.fonia.words.WordMatcher
 import tech.fonia.words.WordsAdvice
 import tech.fonia.words.WordsCheck
@@ -138,8 +140,6 @@ class SoundJudge(
         /** His own reference (anchors, group, loudness); not thread-safe, so used under its own lock. */
         personal: PersonalReference? = null,
         profileIsAdult: Boolean = false,
-        /** The trial is being said again: the recogniser no longer refuses another word, so it never holds him on it. */
-        isRetry: Boolean = false,
     ): Judged? {
         val judge = ready.await() ?: return null
         val clip = Clip(take.samples, take.sampleRate, take.dropped)
@@ -153,7 +153,7 @@ class SoundJudge(
         val seconds = take.samples.size / take.sampleRate
         val budget = fullBudgetMs(seconds)
         // Sentences and single words: the word recogniser listens to the same take on its own thread while the sound
-        // heads work. In a sentence it checks the words were said; for one word it refuses another word.
+        // heads work. In a sentence it checks the words were said; one word is judged only when it heard that word.
         val isSentence = request.level == tech.fonia.judge.Level.Sentence
         val heardWords = words?.takeIf { isSentence || request.level == tech.fonia.judge.Level.Word }?.let { host ->
             scope.async { host.hear(take.samples, take.sampleRate, timeoutMs = (2_000 + 400 * seconds).toLong()) }
@@ -206,30 +206,13 @@ class SoundJudge(
         val bySound = map(result, sound).copy(visual = result.visual, hint = hint, joinedReference = joined, dot = dot, model = modelTag)
         val heardNow = heardWords?.await()
         val check = heardNow?.takeIf { isSentence }?.let { WordMatcher.check(request.text, it) }
-        val judged = when {
-            check != null -> withWords(bySound, check)
-
-            // One word, praised by the sound heads, but the recogniser is sure another word was said („val” for
-            // „pară”): not praised, said again. The practised sound itself is never the recogniser's business.
-            // Asked again once at most: on a retry the sound verdict stands.
-            heardNow != null && !isSentence && !isRetry && bySound.cue == Cue.Correct &&
-                tech.fonia.words.OtherWord.isOther(request.text, request.sound.raw, heardNow) -> {
-                Log.i(WORDS_TAG, "take '${request.text}' heard '${heardNow.text}' conf=${"%.2f".format(heardNow.confidence)}: another word, not praised")
-                bySound.copy(
-                    verdict = TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "Mai spune o dată", keepsTake = false),
-                    cue = Cue.Retake,
-                    kind = null,
-                    hint = null,
-                    dot = null,
-                    joinedReference = false,
-                    trace = "${bySound.trace} otherWord(asr='${heardNow.text}')",
-                )
-            }
-
-            else -> {
-                if (heardNow != null && !isSentence) Log.i(WORDS_TAG, "take '${request.text}' heard '${heardNow.text}' conf=${"%.2f".format(heardNow.confidence)}")
-                bySound
-            }
+        val judged = byWords(bySound, heardNow, request.text, request.sound.raw, request.level, check) ?: bySound
+        if (heardNow != null && !isSentence) {
+            Log.i(
+                WORDS_TAG,
+                "take '${request.text}' heard '${heardNow.text}' conf=${"%.2f".format(heardNow.confidence)} " +
+                    "sound=${bySound.cue} -> ${judged.cue} \"${judged.verdict.title}\"",
+            )
         }
         if (check != null) {
             val t = words?.lastTimings
@@ -261,51 +244,124 @@ class SoundJudge(
      */
     private fun fullBudgetMs(seconds: Double): Long = Pacing.current.judgeBudget(seconds, isEmulator)
 
-    /**
-     * What the words add to the sound verdict of a sentence. The recogniser never judges the sound; it only knows
-     * which words were said. So: a sentence with words missing is not praised (he hears which word to add), and a
-     * sentence the sound heads could not decide, but whose every word was heard, is accepted for what is true about
-     * it. When the recogniser abstains (quiet, nothing, unsure), the sound verdict stands.
-     */
-    private fun withWords(bySound: Judged, check: WordsCheck): Judged {
-        if (check.abstain != null || check.words.isEmpty()) return bySound
-        val note = "words=${check.said}/${check.words.size}"
-        return when {
-            bySound.cue == Cue.Correct && !check.mostSaid() -> bySound.copy(
-                verdict = TakeVerdict(
-                    rating = Rating.nearly,
-                    outcome = Attempt.Outcome.Almost,
-                    title = WordsAdvice.next(check) ?: "Mai spune o dată, cu toate cuvintele.",
-                ),
-                cue = Cue.Almost,
-                trace = "${bySound.trace} $note",
-            )
-
-            // In a sentence the sound is short by nature: "too short / not heard" against every word heard (the word
-            // with the sound included, written with its letter) is the length rule misfiring, not a missing sound.
-            // Seen with a clear adult voice: „Păpușa are o șapcă.” 4/4 words, p=0.97, yet "N-am auzit Ș-ul".
-            (bySound.cue == Cue.Instruct || bySound.cue == Cue.Almost) && check.allSaid() &&
-                (bySound.kind == tech.fonia.model.ErrorKind.WeakOrShort || bySound.kind == tech.fonia.model.ErrorKind.Omission) -> bySound.copy(
-                verdict = TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Ai spus toată propoziția!"),
-                cue = Cue.Correct,
-                kind = null,
-                hint = null,
-                trace = "${bySound.trace} $note lengthRuleOverruled",
-            )
-
-            bySound.cue == Cue.Retake && check.allSaid() -> bySound.copy(
-                verdict = TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Ai spus toată propoziția!"),
-                cue = Cue.Correct,
-                trace = "${bySound.trace} $note",
-            )
-
-            else -> bySound.copy(trace = "${bySound.trace} $note")
-        }
-    }
-
     companion object {
         private const val TAG = "FoniaJudge"
         private const val WORDS_TAG = "FoniaWords"
+
+        /**
+         * What the word recogniser changes about a word or a sentence the sound heads judged, or null when the sound
+         * verdict stands (iOS `TakeJudge.byWords`). Capture problems (too loud, too quiet) and takes the heads could not
+         * decide keep their own line. Otherwise the sound verdict only stands for a take in which the recogniser heard
+         * the words: a cough's burst passes the S check as a hiss, a hum passes for an L. On a retry too: the child can
+         * always go on with „Mai departe”. [check] is the sentence's word check, when one was made.
+         */
+        internal fun byWords(
+            bySound: Judged,
+            heard: Heard?,
+            text: String,
+            sound: String,
+            level: Level,
+            check: WordsCheck? = heard?.takeIf { level == Level.Sentence }?.let { WordMatcher.check(text, it) },
+        ): Judged? {
+            if (heard == null || (level != Level.Word && level != Level.Sentence)) return null
+            val judged = bySound.verdict.outcome != Attempt.Outcome.Unclear
+            if (judged && OtherWord.heardNoWord(heard)) return noWord(bySound, text, level)
+            if (level == Level.Sentence) return check?.takeIf { it.abstain == null && it.words.isNotEmpty() }?.let { withWords(bySound, it) }
+            if (judged && !OtherWord.heardAsked(text, sound, heard)) return otherWord(bySound, heard.text, text)
+            return null
+        }
+
+        /**
+         * A word or sentence in which the recogniser heard no word at all: not taken as said, whatever the sound heads
+         * made of it. Nothing about the sound is said, and the adult sees why.
+         */
+        private fun noWord(bySound: Judged, asked: String, level: Level): Judged {
+            val sentence = level == Level.Sentence
+            return notJudged(
+                bySound,
+                TakeVerdict(
+                    rating = null,
+                    outcome = Attempt.Outcome.Unclear,
+                    title = if (sentence) "Nu am auzit propoziția" else "Nu am auzit cuvântul",
+                    tip = if (sentence) "Spune propoziția, rar și clar." else "Spune „$asked”, rar și clar.",
+                    keepsTake = false,
+                    adultNote = "Telefonul n-a auzit niciun cuvânt.",
+                ),
+                "noWord",
+            )
+        }
+
+        /**
+         * One word in which the recogniser did not hear the word asked („casă” for „suc”, a hum, a scrap): not judged,
+         * said again. Nothing about the sound is said: the practised sound is never the recogniser's business, and a
+         * child is not told a word was wrong on a recogniser's say. The adult sees what was heard.
+         */
+        private fun otherWord(bySound: Judged, heard: String, asked: String): Judged = notJudged(
+            bySound,
+            TakeVerdict(
+                rating = null,
+                outcome = Attempt.Outcome.Unclear,
+                title = "Mai spune o dată",
+                tip = "Spune „$asked”, rar și clar.",
+                keepsTake = false,
+                adultNote = "Telefonul a auzit „$heard”, nu „$asked”.",
+            ),
+            "otherWord(asr='$heard')",
+        )
+
+        /** A take the words turned into a retake: no cue but "say it again", nothing kept for his progress or reference. */
+        private fun notJudged(bySound: Judged, verdict: TakeVerdict, note: String): Judged = bySound.copy(
+            verdict = verdict,
+            cue = Cue.Retake,
+            kind = null,
+            heard = null,
+            hint = null,
+            dot = null,
+            joinedReference = false,
+            trace = "${bySound.trace} $note",
+        )
+
+        /**
+         * What the words add to the sound verdict of a sentence. The recogniser never judges the sound; it only knows
+         * which words were said. So: a sentence with words missing is not praised (he hears which word to add), and a
+         * sentence the sound heads could not decide, but whose every word was heard, is accepted for what is true about
+         * it. When the recogniser abstains (quiet, nothing, unsure), the sound verdict stands.
+         */
+        private fun withWords(bySound: Judged, check: WordsCheck): Judged {
+            if (check.abstain != null || check.words.isEmpty()) return bySound
+            val note = "words=${check.said}/${check.words.size}"
+            return when {
+                bySound.cue == Cue.Correct && !check.mostSaid() -> bySound.copy(
+                    verdict = TakeVerdict(
+                        rating = Rating.nearly,
+                        outcome = Attempt.Outcome.Almost,
+                        title = WordsAdvice.next(check) ?: "Mai spune o dată, cu toate cuvintele.",
+                    ),
+                    cue = Cue.Almost,
+                    trace = "${bySound.trace} $note",
+                )
+
+                // In a sentence the sound is short by nature: "too short / not heard" against every word heard (the word
+                // with the sound included, written with its letter) is the length rule misfiring, not a missing sound.
+                // Seen with a clear adult voice: „Păpușa are o șapcă.” 4/4 words, p=0.97, yet "N-am auzit Ș-ul".
+                (bySound.cue == Cue.Instruct || bySound.cue == Cue.Almost) && check.allSaid() &&
+                    (bySound.kind == tech.fonia.model.ErrorKind.WeakOrShort || bySound.kind == tech.fonia.model.ErrorKind.Omission) -> bySound.copy(
+                    verdict = TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Ai spus toată propoziția!"),
+                    cue = Cue.Correct,
+                    kind = null,
+                    hint = null,
+                    trace = "${bySound.trace} $note lengthRuleOverruled",
+                )
+
+                bySound.cue == Cue.Retake && check.allSaid() -> bySound.copy(
+                    verdict = TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Ai spus toată propoziția!"),
+                    cue = Cue.Correct,
+                    trace = "${bySound.trace} $note",
+                )
+
+                else -> bySound.copy(trace = "${bySound.trace} $note")
+            }
+        }
 
         fun live(context: Context, scope: CoroutineScope): SoundJudge {
             val app = context.applicationContext

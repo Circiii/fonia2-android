@@ -1,5 +1,6 @@
 package tech.fonia.features.session
 
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import org.junit.Assert.assertEquals
@@ -23,7 +24,8 @@ import tech.fonia.model.ErrorKind
 import tech.fonia.model.SoundId
 import tech.fonia.model.Verdict
 import tech.fonia.store.Attempt
-import java.io.File
+import tech.fonia.words.Heard
+import tech.fonia.words.HeardWord
 
 /** The new judge behind his verdict screens: his words, one short line, never a "wrong", retakes by itself. */
 class SoundJudgeTests {
@@ -91,10 +93,70 @@ class SoundJudgeTests {
 
     @Test
     fun everyLineIsShortAndKind() {
-        for (sound in SoundID.entries) for (kind in ErrorKind.entries) {
-            checkLine(SoundJudge.map(result(Verdict.NamedError(kind)), content.sound(sound)).verdict.title)
+        for (sound in SoundID.entries) {
+            for (kind in ErrorKind.entries) {
+                checkLine(SoundJudge.map(result(Verdict.NamedError(kind)), content.sound(sound)).verdict.title)
+            }
         }
         checkLine(SoundJudge.map(result(Verdict.Almost), content.sound(SoundID.Sh)).verdict.title)
+    }
+
+    private fun heard(text: String, confidence: Double = 0.9) =
+        Heard(text.split(' ').filter { it.isNotEmpty() }.map { HeardWord(it, 0.0, 0.3, confidence) }, 0.4, confidence, 1.0)
+
+    /** „suc” judged by the sound heads as [verdict], then by what the recogniser heard (iOS `LessonWordsTests`). */
+    private fun suc(heard: Heard?, verdict: Verdict = Verdict.Correct, level: Level = Level.Word, text: String = "suc") =
+        SoundJudge.map(result(verdict), content.sound(SoundID.S)).let { SoundJudge.byWords(it, heard, text, "s", level) ?: it }
+
+    @Test
+    fun coughIsNotPraised() {
+        // A cough's burst passes the S check as a hiss; the recogniser is left with nothing, or a scrap it is not sure of.
+        for (cough in listOf(Heard.nothing, heard("eni", confidence = 0.13))) {
+            for (bySound in listOf(Verdict.Correct, Verdict.Almost, Verdict.NamedError(ErrorKind.PlaceSwap, SoundId.Sh))) {
+                val judged = suc(cough, bySound)
+                assertNull(judged.verdict.rating)
+                assertEquals("Nu am auzit cuvântul", judged.verdict.title)
+                assertEquals("Spune „suc”, rar și clar.", judged.verdict.tip)
+                assertEquals("Telefonul n-a auzit niciun cuvânt.", judged.verdict.adultNote)
+                assertEquals(SoundJudge.Cue.Retake, judged.cue)
+                assertEquals(Attempt.Outcome.Unclear, judged.verdict.outcome)
+                assertFalse(judged.verdict.keepsTake)
+                assertFalse(judged.joinedReference)
+                assertNull(judged.dot)
+                checkLine(judged.verdict.title)
+            }
+        }
+        // A sentence the sound heads judged, with no word heard, is not taken as said either.
+        val sentence = suc(Heard.nothing, level = Level.Sentence, text = "Sara are suc.")
+        assertEquals("Nu am auzit propoziția", sentence.verdict.title)
+        assertNull(sentence.verdict.rating)
+        // A capture problem or an undecided take keeps its own line.
+        val quiet = result(Verdict.Retake).copy(retakeReason = tech.fonia.judge.RetakeReason.TooQuiet)
+        assertNull(SoundJudge.byWords(SoundJudge.map(quiet, content.sound(SoundID.S)), Heard.nothing, "suc", "s", Level.Word))
+        assertNull(SoundJudge.byWords(SoundJudge.map(result(Verdict.Unsure), content.sound(SoundID.S)), Heard.nothing, "suc", "s", Level.Word))
+        // The word heard: the sound verdict stands. Without the recogniser too.
+        assertEquals(Rating.yes, suc(heard("suc")).verdict.rating)
+        assertEquals(Rating.yes, suc(null).verdict.rating)
+    }
+
+    @Test
+    fun onlyTheAskedWordIsJudged() {
+        for (other in listOf(heard("casă"), heard("mm"), heard("nu știu"), heard("suc", confidence = 0.35))) {
+            val judged = suc(other)
+            assertNull(other.text, judged.verdict.rating)
+            assertEquals(other.text, "Mai spune o dată", judged.verdict.title)
+            assertEquals(other.text, "Telefonul a auzit „${other.text}”, nu „suc”.", judged.verdict.adultNote)
+            assertEquals(other.text, SoundJudge.Cue.Retake, judged.cue)
+            checkLine(judged.verdict.title)
+        }
+        // Not only praise: an "almost" for another word is not the word's either.
+        assertEquals("Mai spune o dată", suc(heard("casă"), Verdict.Almost).verdict.title)
+        // A letter added by the recogniser, or the practised sound said another way, is still the word.
+        for (same in listOf(heard("sunc"), heard("tuc"), heard("ă suc"))) {
+            assertEquals(same.text, Rating.yes, suc(same).verdict.rating)
+        }
+        // A sentence keeps its word check: another word in it is the word matcher's business.
+        assertEquals(Rating.yes, suc(heard("sara are suc"), level = Level.Sentence, text = "Sara are suc.").verdict.rating)
     }
 
     @Test

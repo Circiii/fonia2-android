@@ -42,6 +42,8 @@ data class TakeVerdict(
     /** The target sound as heard. If an adult says it was good, it teaches the phone this voice. */
     val anchor: FricativeSegment? = null,
     val anchorPlace: SibilantPlace? = null,
+    /** What the phone heard, for the adult only, never shown to the child (iOS `TakeVerdict.adultNote`). */
+    val adultNote: String? = null,
 )
 
 /**
@@ -117,6 +119,7 @@ object VerdictWriter {
         val other = rival(sound.id)
         return when (outcome) {
             SoundOutcome.Good -> TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = pick(Praise.short), detail = Praise.clear(letter))
+
             is SoundOutcome.WrongPlace -> {
                 val fix = sound.fixes.firstOrNull { it.`when` == "sună ca $other" } ?: sound.fixes.firstOrNull { it.`when`.contains(other) }
                 val times = if (outcome.of > 1) " ${timesOf(outcome.count, outcome.of)}." else ""
@@ -129,6 +132,7 @@ object VerdictWriter {
                     pose = sound.viseme,
                 )
             }
+
             SoundOutcome.Missing -> TakeVerdict(
                 rating = Rating.notYet,
                 outcome = Attempt.Outcome.NotYet,
@@ -137,6 +141,7 @@ object VerdictWriter {
                 tip = sound.how.lastOrNull(),
                 pose = sound.viseme,
             )
+
             is SoundOutcome.Partial -> TakeVerdict(
                 rating = Rating.nearly,
                 outcome = Attempt.Outcome.Almost,
@@ -144,15 +149,18 @@ object VerdictWriter {
                 detail = "Am auzit $letter ${timesOf(outcome.heard, outcome.of).lowercasedFirstLetterForSentence}.",
                 tip = "Lungește puțin fiecare $letter.",
             )
+
             SoundOutcome.Weak -> {
                 val fix = sound.fixes.firstOrNull { it.`when`.contains("limba") }
                 TakeVerdict(rating = Rating.nearly, outcome = Attempt.Outcome.Almost, title = "Sună puțin moale", tip = fix?.tip ?: "Ține limba în spatele dinților.", pose = sound.viseme)
             }
+
             SoundOutcome.Unvoiced -> {
                 // Swift's `lowercased()` is locale-independent.
                 val fix = sound.fixes.firstOrNull { it.tip.lowercase().contains("vocea") } ?: sound.fixes.firstOrNull()
                 TakeVerdict(rating = Rating.nearly, outcome = Attempt.Outcome.Almost, title = "Pornește vocea", detail = "Gâtul n-a vibrat.", tip = fix?.tip, pose = sound.viseme)
             }
+
             SoundOutcome.LateralHint -> TakeVerdict(
                 rating = null,
                 outcome = Attempt.Outcome.Unclear,
@@ -162,6 +170,7 @@ object VerdictWriter {
                 pose = sound.viseme,
                 asksAdult = true,
             )
+
             is SoundOutcome.Unclear -> when (outcome.reason) {
                 UnclearReason.LOW_BANDWIDTH -> TakeVerdict(
                     rating = null,
@@ -170,7 +179,9 @@ object VerdictWriter {
                     tip = "Dacă ai căști, scoate-le: cu microfonul telefonului aud mai bine.",
                     asksAdult = true,
                 )
+
                 UnclearReason.NO_TARGET -> TakeVerdict(rating = null, outcome = Attempt.Outcome.NotJudged, title = "Te-am auzit", asksAdult = true)
+
                 else -> TakeVerdict(
                     rating = null,
                     outcome = Attempt.Outcome.Unclear,
@@ -179,6 +190,7 @@ object VerdictWriter {
                     tip = "Mai spune o dată, rar.",
                 )
             }
+
             else -> TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "Nu știu sigur", tip = "Mai spune o dată, rar.")
         }
     }
@@ -187,7 +199,9 @@ object VerdictWriter {
         capture(outcome)?.let { return it }
         return when (outcome) {
             SoundOutcome.Tap, SoundOutcome.Good -> TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = pick(Praise.short), detail = "Am auzit R-ul.")
+
             SoundOutcome.Trill -> TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Bravo! Limba a vibrat.")
+
             is SoundOutcome.Partial -> TakeVerdict(
                 rating = Rating.nearly,
                 outcome = Attempt.Outcome.Almost,
@@ -196,10 +210,12 @@ object VerdictWriter {
                 tip = "Ridică vârful limbii la fiecare R.",
                 pose = sound.viseme,
             )
+
             SoundOutcome.Missing -> {
                 val fix = sound.fixes.firstOrNull { it.`when`.contains("lipsește") }
                 TakeVerdict(rating = Rating.notYet, outcome = Attempt.Outcome.NotYet, title = "N-am auzit R-ul", tip = fix?.tip ?: sound.how.firstOrNull(), pose = sound.viseme)
             }
+
             else -> TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "Nu știu sigur", tip = "Mai spune o dată, rar.", asksAdult = true)
         }
     }
@@ -213,13 +229,18 @@ object VerdictWriter {
         val good = TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = pick(Praise.short), detail = Praise.clear(sound.shortLetter))
         return when (outcome) {
             SoundOutcome.NotHeard, SoundOutcome.Clipped -> capture(outcome) ?: notHeard
+
             SoundOutcome.Good -> good
+
             is SoundOutcome.Partial -> if (outcome.heard >= 1) good else personJudges(heard = true, tip = sound.how.firstOrNull(), pose = sound.viseme)
+
             // Headphones blur bursts as much as hisses: the same hint, before the catch-all below.
             is SoundOutcome.Unclear -> if (outcome.reason == UnclearReason.LOW_BANDWIDTH) sibilant(outcome, sound) else personJudges(heard = true, tip = sound.how.firstOrNull(), pose = sound.viseme)
+
             // Only a person can say whether any burst was right.
             is SoundOutcome.WrongPlace, SoundOutcome.Missing, SoundOutcome.TooShort ->
                 personJudges(heard = true, tip = sound.how.firstOrNull(), pose = sound.viseme)
+
             else -> sibilant(outcome, sound)
         }
     }
@@ -242,17 +263,22 @@ object VerdictWriter {
         val words = outcome.words
         return when (outcome.result) {
             SentenceOutcome.Result.NOT_HEARD -> notHeard
+
             SentenceOutcome.Result.ALL_HEARD -> TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Am înțeles fiecare cuvânt", words = words)
+
             SentenceOutcome.Result.SOME_WEAK -> {
                 val word = outcome.weak.firstOrNull()?.word ?: ""
                 TakeVerdict(rating = Rating.nearly, outcome = Attempt.Outcome.Almost, title = "Aproape. Mai ai puțin", tip = "Ascultă „$word” și spune-l mai clar.", words = words)
             }
+
             SentenceOutcome.Result.ONE_MISSED -> {
                 val missed = outcome.missed.firstOrNull()
                 val title = missed?.heard?.let { "„${missed.word}” a sunat ca „$it”" } ?: "N-am auzit „${missed?.word ?: ""}”"
                 TakeVerdict(rating = Rating.nearly, outcome = Attempt.Outcome.Almost, title = title, tip = "Atinge cuvântul ca să-l asculți.", words = words)
             }
+
             SentenceOutcome.Result.UNCLEAR -> TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "Mai încercăm o dată", tip = "Spune propoziția rar, cuvânt cu cuvânt.", words = words)
+
             SentenceOutcome.Result.SEVERAL_MISSED -> {
                 val list = outcome.missed.take(3).joinToString(", ") { "„${it.word}”" }
                 TakeVerdict(rating = Rating.notYet, outcome = Attempt.Outcome.NotYet, title = "Câteva cuvinte au sunat altfel", tip = "Mai exersează $list.", words = words)
@@ -264,10 +290,15 @@ object VerdictWriter {
         val part = parseStress(marked)?.marked ?: marked
         return when (outcome) {
             StressOutcome.NotHeard -> notHeard
+
             StressOutcome.NotJudgeable -> TakeVerdict(rating = null, outcome = Attempt.Outcome.NotJudged, title = "Cum a sunat?", asksAdult = true)
+
             is StressOutcome.SyllablesMissing -> TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "N-am auzit toate silabele", tip = "Spune rar și apasă pe „$part”.")
+
             StressOutcome.Unclear -> TakeVerdict(rating = null, outcome = Attempt.Outcome.Unclear, title = "Silabele au sunat la fel", tip = "Apasă pe „$part”: mai tare, mai sus, puțin mai lung.")
+
             is StressOutcome.Correct -> TakeVerdict(rating = Rating.yes, outcome = Attempt.Outcome.Good, title = "Ai apăsat pe „$part”")
+
             is StressOutcome.Wrong -> {
                 val order = listOf("prima", "a doua", "a treia", "a patra", "a cincea")
                 // Swift indexes only below the count; a negative index would trap there and can't come from the judge.
