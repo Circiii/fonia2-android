@@ -13,6 +13,10 @@ import kotlin.math.sqrt
  * 1e-4): 16 kHz, pre-emphasis 0.97, 25 ms Hann window every 10 ms in a 512-point FFT, zero padding at the edges,
  * 80 Slaney mel bands to 8 kHz, log(power + 2^-24), each band normalised over the clip (mean, standard deviation with
  * N − 1). The output is band after band (`[band][frame]`), the layout the model takes.
+ *
+ * `warp` below 1 squeezes the spectrum down before the mel bands (power at bin k is read from bin k / warp), the
+ * test-time form of vocal tract length normalisation: a child's formants sit higher than the adults' the model learnt
+ * from, and 0.82 ([OtherWord.CHILD_WARP]) brings them back near them. Same as iOS `RoAsrFeatures.Spectrum`.
  */
 object RoAsrFeatures {
     const val RATE = 16_000
@@ -31,8 +35,8 @@ object RoAsrFeatures {
 
     fun frameCount(samples: Int): Int = samples / HOP
 
-    /** [out] gets `BANDS × frames` values, band after band; returns the frame count. */
-    fun compute(samples16k: FloatArray, out: FloatArray): Int {
+    /** [out] gets `BANDS × frames` values, band after band; returns the frame count. [warp] 1: as recorded. */
+    fun compute(samples16k: FloatArray, out: FloatArray, warp: Double = 1.0): Int {
         val frames = frameCount(samples16k.size)
         require(out.size >= frames * BANDS)
         if (frames == 0) return 0
@@ -43,7 +47,9 @@ object RoAsrFeatures {
         val fft = Fft(FFT)
         val re = DoubleArray(FFT)
         val im = DoubleArray(FFT)
-        val power = DoubleArray(FFT / 2 + 1)
+        var power = DoubleArray(FFT / 2 + 1)
+        val warped = if (warp == 1.0) null else warpTable(power.size, warp)
+        var squeezed = if (warped == null) DoubleArray(0) else DoubleArray(power.size)
         val logMel = DoubleArray(BANDS * frames)
         for (t in 0 until frames) {
             val start = t * HOP - FFT / 2
@@ -54,6 +60,17 @@ object RoAsrFeatures {
             }
             fft.transform(re, im)
             for (k in power.indices) power[k] = re[k] * re[k] + im[k] * im[k]
+            if (warped != null) {
+                val last = power.size - 1
+                for (k in power.indices) {
+                    val low = warped.low[k]
+                    val share = warped.share[k]
+                    squeezed[k] = power[low] * (1 - share) + power[min(low + 1, last)] * share
+                }
+                val swap = power
+                power = squeezed
+                squeezed = swap
+            }
             for (b in 0 until BANDS) {
                 val weights = mel[b]
                 var sum = 0.0
@@ -77,6 +94,20 @@ object RoAsrFeatures {
             for (t in 0 until frames) out[b * frames + t] = ((logMel[b * frames + t] - mean) / std).toFloat()
         }
         return frames
+    }
+
+    /** For each output bin, the bin it is read from and how far towards the next one. */
+    private class WarpTable(val low: IntArray, val share: DoubleArray)
+
+    private fun warpTable(bins: Int, warp: Double): WarpTable {
+        val low = IntArray(bins)
+        val share = DoubleArray(bins)
+        for (k in 0 until bins) {
+            val source = min(k / warp, (bins - 1).toDouble())
+            low[k] = source.toInt()
+            share[k] = source - low[k]
+        }
+        return WarpTable(low, share)
     }
 
     /** librosa's `filters.mel(norm="slaney", htk=False)`: triangles on the Slaney mel scale, each of unit area. */

@@ -49,7 +49,7 @@ class WordsTests {
         val ids = intArrayOf(5, 1, 1, 2, 5, 3, 4, 5)
         val values = FloatArray(ids.size * 6) { -20f }
         ids.forEachIndexed { t, id -> values[t * 6 + id] = -0.05f }
-        val heard = CtcWords.decode(CtcOutput(ids.size, 6, values), vocabulary)
+        val heard = CtcWords.decode(CtcFrames(values, ids.size, 6), vocabulary)
         assertEquals("leul are", heard.text)
         assertEquals(0.08, heard.words[0].start, 1e-9)
         assertEquals(0.32, heard.words[0].end, 1e-9)

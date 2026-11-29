@@ -2,6 +2,10 @@ package tech.fonia.domain
 
 import java.io.File
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Where the shared content comes from: a function from a path relative to the content root to the file's bytes, or
@@ -73,6 +77,45 @@ class FoniaContent private constructor(
                 listening = decode("listening", source),
                 soundsByID = byID,
             )
+        }
+
+        /** The files written in Romanian. `english.json` is left out: its words are not what a child says in a lesson. */
+        val romanianFiles = listOf("sounds", "exercises", "diction", "listening", "coach_plans")
+
+        /**
+         * Every word the Romanian files hold, once each in the order first met: lower case, comma-below Ș and Ț,
+         * letters only, split at anything else. What a child in a lesson most likely says, the asked word or another
+         * (the word check's rivals). A file that is missing or does not parse is skipped.
+         */
+        fun romanianWords(source: ContentSource): List<String> {
+            val seen = HashSet<String>()
+            val words = ArrayList<String>()
+            fun take(text: String) {
+                val lowered = text.lowercase().replace('ş', 'ș').replace('ţ', 'ț')
+                val current = StringBuilder()
+                fun close() {
+                    if (current.isNotEmpty()) {
+                        val word = current.toString()
+                        if (seen.add(word)) words += word
+                    }
+                    current.setLength(0)
+                }
+                for (c in lowered) if (c in 'a'..'z' || c in "ăâîșț") current.append(c) else close()
+                close()
+            }
+            fun walk(value: JsonElement) {
+                when (value) {
+                    is JsonPrimitive -> if (value.isString) take(value.content)
+                    is JsonArray -> value.forEach(::walk)
+                    is JsonObject -> value.keys.sorted().forEach { walk(value.getValue(it)) }
+                }
+            }
+            for (name in romanianFiles) {
+                val bytes = source.read("$jsonFolder/$name.json") ?: continue
+                val value = runCatching { Json.parseToJsonElement(utf8Text(bytes)) }.getOrNull() ?: continue
+                walk(value)
+            }
+            return words
         }
 
         private inline fun <reified Value> decode(name: String, source: ContentSource): Value {

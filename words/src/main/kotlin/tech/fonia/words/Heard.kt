@@ -6,15 +6,24 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.exp
+import kotlin.math.ln
 
 /** One word the recogniser wrote, with when it was said and how sure the model was of its weakest piece (0…1). */
 data class HeardWord(val text: String, val start: Double, val end: Double, val confidence: Double)
 
 /**
  * What the recogniser heard in one clip. [blankShare] is the share of frames with no speech sound at all;
- * [confidence] the mean certainty over the frames that carry a piece (0 when there is none).
+ * [confidence] the mean certainty over the frames that carry a piece (0 when there is none). [frames] is what the
+ * network put out, frame by frame: [RoWordLattice] scores the asked word against it. Null when the words did not come
+ * from the model (a test, an older caller).
  */
-data class Heard(val words: List<HeardWord>, val blankShare: Double, val confidence: Double, val seconds: Double) {
+data class Heard(
+    val words: List<HeardWord>,
+    val blankShare: Double,
+    val confidence: Double,
+    val seconds: Double,
+    val frames: CtcFrames? = null,
+) {
     val text: String get() = words.joinToString(" ") { it.text }
 
     companion object {
@@ -44,15 +53,22 @@ class RoAsrVocabulary(val tokens: List<String>, val blank: Int, val frameSeconds
     }
 }
 
-/** The network's output for one clip: `frames × vocabulary` log-probabilities, row after row. */
-class CtcOutput(val frames: Int, val width: Int, val values: FloatArray)
+/**
+ * The network's output for one clip: `rows × width` log-probabilities, row after row ([width] is the vocabulary with
+ * its blank).
+ */
+class CtcFrames(val logProbs: FloatArray, val rows: Int, val width: Int) {
+    init {
+        require(logProbs.size >= rows * width)
+    }
+}
 
 /** Greedy CTC with times: the best piece per frame, repeats and blanks collapsed, pieces joined into words. */
 object CtcWords {
     private const val WORD_START = '▁'
 
-    fun decode(output: CtcOutput, vocabulary: RoAsrVocabulary): Heard {
-        val frames = output.frames
+    fun decode(output: CtcFrames, vocabulary: RoAsrVocabulary): Heard {
+        val frames = output.rows
         if (frames == 0) return Heard.nothing
         val width = output.width
         val blank = vocabulary.blank
@@ -67,7 +83,7 @@ object CtcWords {
             var bestValue = Float.NEGATIVE_INFINITY
             val row = t * width
             for (v in 0 until width) {
-                val value = output.values[row + v]
+                val value = output.logProbs[row + v]
                 if (value > bestValue) {
                     bestValue = value
                     best = v
@@ -111,6 +127,35 @@ object CtcWords {
             blankShare = blanks.toDouble() / frames,
             confidence = if (certaintyCount == 0) 0.0 else certaintySum / certaintyCount,
             seconds = frames * vocabulary.frameSeconds,
+            frames = output,
         )
+    }
+
+    /**
+     * What the network would put out for [text] said cleanly: each word in the model's longest pieces, one frame a
+     * piece with a blank between, quiet frames around it, the piece or the blank at [confidence] in every frame. For
+     * tests and previews of the word check; a letter no piece spells is left out.
+     */
+    fun spoken(text: String, confidence: Double = 0.95, vocabulary: RoAsrVocabulary): Heard {
+        val pieces = RoWordLattice.Pieces(vocabulary)
+        val path = mutableListOf<Int?>(null, null)
+        for (word in WordMatcher.words(text)) {
+            var letters = WORD_START + word
+            while (letters.isNotEmpty()) {
+                val length = (minOf(pieces.longest, letters.length) downTo 1).firstOrNull { pieces.id[letters.take(it)] != null }
+                if (length != null) {
+                    path += pieces.id[letters.take(length)]
+                    path += null
+                    letters = letters.drop(length)
+                } else {
+                    letters = letters.drop(1)
+                }
+            }
+        }
+        path += listOf(null, null, null)
+        val width = vocabulary.size
+        val logProbs = FloatArray(path.size * width) { ln((1 - confidence) / (width - 1)).toFloat() }
+        for ((t, piece) in path.withIndex()) logProbs[t * width + (piece ?: vocabulary.blank)] = ln(confidence).toFloat()
+        return decode(CtcFrames(logProbs, path.size, width), vocabulary)
     }
 }

@@ -19,8 +19,11 @@ import tech.fonia.words.Heard
 import tech.fonia.words.RoAsrModel
 import java.util.concurrent.Executors
 
-/** One clip for the word recogniser: the samples at their own rate. */
-class RoAsrInput(val samples: FloatArray, val sampleRate: Double)
+/**
+ * One clip for the word recogniser: the samples at their own rate. [warp] squeezes the spectrum first (1: as recorded;
+ * see `RoAsrFeatures`), for the second listen to a child's voice.
+ */
+class RoAsrInput(val samples: FloatArray, val sampleRate: Double, val warp: Double = 1.0)
 
 /** Where the time of the last clip went, milliseconds. */
 data class RoAsrTimings(val loadMs: Double = 0.0, val featureMs: Double = 0.0, val modelMs: Double = 0.0, val audioSeconds: Double = 0.0) {
@@ -83,7 +86,7 @@ class RoAsrHost(
         if (input.samples.isEmpty() || input.sampleRate <= 0) return@async null
         val loaded = ensureLoaded()
         val samples16k = if (input.sampleRate == 16_000.0) input.samples else ZipaPhoneScorer.to16k(Clip(input.samples, input.sampleRate))
-        val heard = loaded.hear(samples16k)
+        val heard = loaded.hear(samples16k, input.warp)
         lastTimings = lastTimings.copy(
             featureMs = loaded.lastFeatureNanos / 1e6, modelMs = loaded.lastModelNanos / 1e6, audioSeconds = samples16k.size / 16_000.0,
         )
@@ -91,11 +94,11 @@ class RoAsrHost(
     }.await()
 
     /**
-     * The words in [samples] within [timeoutMs], or null (timeout, no model, failure). Cancelling the caller only
-     * stops the wait.
+     * The words in [samples] within [timeoutMs], or null (timeout, no model, failure), the spectrum squeezed by [warp]
+     * first. Cancelling the caller only stops the wait.
      */
-    suspend fun hear(samples: FloatArray, sampleRate: Double, timeoutMs: Long): Heard? = try {
-        withTimeoutOrNull(timeoutMs) { run(RoAsrInput(samples, sampleRate)) }
+    suspend fun hear(samples: FloatArray, sampleRate: Double, timeoutMs: Long, warp: Double = 1.0): Heard? = try {
+        withTimeoutOrNull(timeoutMs) { run(RoAsrInput(samples, sampleRate, warp)) }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {

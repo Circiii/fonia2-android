@@ -9,8 +9,8 @@ import java.nio.LongBuffer
 
 /** Anything that turns 16 kHz samples into words: the real model, or a stand-in in tests. */
 fun interface WordRecognizer {
-    /** Null when the model cannot run. */
-    fun hear(samples16k: FloatArray): Heard?
+    /** Null when the model cannot run. [warp] squeezes the spectrum first (1: as recorded; see [RoAsrFeatures]). */
+    fun hear(samples16k: FloatArray, warp: Double): Heard?
 }
 
 /**
@@ -33,36 +33,63 @@ class RoAsrModel private constructor(
     var lastModelNanos = 0L
         private set
 
-    override fun hear(samples16k: FloatArray): Heard {
+    /** The words in a 16 kHz clip, as recorded. */
+    fun hear(samples16k: FloatArray): Heard = hear(samples16k, 1.0)
+
+    /** The words in a 16 kHz clip. [warp] squeezes the spectrum first (see [RoAsrFeatures]). */
+    override fun hear(samples16k: FloatArray, warp: Double): Heard {
         lastFeatureNanos = 0
         lastModelNanos = 0
         val pieces = Pieces.cut(samples16k, RoAsrFeatures.RATE, maxPieceSeconds)
-        if (pieces.size == 1) return hearPiece(samples16k)
+        if (pieces.size == 1) return hearPiece(samples16k, warp)
         val words = ArrayList<HeardWord>()
         var blank = 0.0
         var certainty = 0.0
         var certaintyWeight = 0.0
         var seconds = 0.0
+        val logProbs = ArrayList<FloatArray>()
+        var rows = 0
         for (range in pieces) {
             val offset = range.first.toDouble() / RoAsrFeatures.RATE
-            val heard = hearPiece(samples16k.copyOfRange(range.first, range.last + 1))
+            val heard = hearPiece(samples16k.copyOfRange(range.first, range.last + 1), warp)
             for (w in heard.words) words += w.copy(start = w.start + offset, end = w.end + offset)
+            heard.frames?.let { frames ->
+                logProbs += frames.logProbs.copyOf(frames.rows * frames.width)
+                rows += frames.rows
+            }
             blank += heard.blankShare * heard.seconds
             val voiced = (1 - heard.blankShare) * heard.seconds
             certainty += heard.confidence * voiced
             certaintyWeight += voiced
             seconds += heard.seconds
         }
-        return Heard(words, if (seconds > 0) blank / seconds else 1.0, if (certaintyWeight > 0) certainty / certaintyWeight else 0.0, seconds)
+        val frames = if (rows > 0) {
+            val all = FloatArray(rows * vocabulary.size)
+            var at = 0
+            for (part in logProbs) {
+                part.copyInto(all, at)
+                at += part.size
+            }
+            CtcFrames(all, rows, vocabulary.size)
+        } else {
+            null
+        }
+        return Heard(
+            words,
+            if (seconds > 0) blank / seconds else 1.0,
+            if (certaintyWeight > 0) certainty / certaintyWeight else 0.0,
+            seconds,
+            frames,
+        )
     }
 
-    private fun hearPiece(samples16k: FloatArray): Heard {
+    private fun hearPiece(samples16k: FloatArray, warp: Double): Heard {
         val start = System.nanoTime()
         val frames = RoAsrFeatures.frameCount(samples16k.size)
         if (frames < MIN_FRAMES) return Heard.nothing
         val needed = frames * RoAsrFeatures.BANDS
         if (features.size < needed) features = FloatArray(needed)
-        RoAsrFeatures.compute(samples16k, features)
+        RoAsrFeatures.compute(samples16k, features, warp)
         val afterFeatures = System.nanoTime()
         val output = run(features, frames)
         lastFeatureNanos += afterFeatures - start
@@ -71,7 +98,7 @@ class RoAsrModel private constructor(
     }
 
     /** Runs the network on [frames] columns of features laid out band after band. */
-    fun run(features: FloatArray, frames: Int): CtcOutput {
+    fun run(features: FloatArray, frames: Int): CtcFrames {
         val x = OnnxTensor.createTensor(
             environment,
             FloatBuffer.wrap(features, 0, frames * RoAsrFeatures.BANDS),
@@ -87,7 +114,7 @@ class RoAsrModel private constructor(
                     val rows = shape[1].toInt()
                     val values = FloatArray(rows * vocabulary.size)
                     tensor.floatBuffer.get(values)
-                    return CtcOutput(rows, vocabulary.size, values)
+                    return CtcFrames(values, rows, vocabulary.size)
                 }
             } finally {
                 length.close()

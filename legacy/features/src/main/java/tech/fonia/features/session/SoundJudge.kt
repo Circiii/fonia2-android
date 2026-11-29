@@ -5,6 +5,7 @@ import android.content.res.AssetManager
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -13,7 +14,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.fonia.audio.CapturedClip
 import tech.fonia.design.Rating
+import tech.fonia.domain.ContentSource
 import tech.fonia.domain.Exercise
+import tech.fonia.domain.FoniaContent
 import tech.fonia.domain.Language
 import tech.fonia.domain.RepeatPrompt
 import tech.fonia.domain.Rung
@@ -47,6 +50,8 @@ import tech.fonia.model.Verdict
 import tech.fonia.store.Attempt
 import tech.fonia.words.Heard
 import tech.fonia.words.OtherWord
+import tech.fonia.words.RoRivalWords
+import tech.fonia.words.RoWordLattice
 import tech.fonia.words.WordMatcher
 import tech.fonia.words.WordsAdvice
 import tech.fonia.words.WordsCheck
@@ -64,12 +69,22 @@ class SoundJudge(
     val zipa: ZipaHost?,
     /** The Romanian word recogniser, when the APK carries it: it checks that a sentence's words were said. */
     val words: RoAsrHost? = null,
+    /**
+     * The lessons' own words (`FoniaContent.romanianWords`): a take one of them fits clearly better than the asked word
+     * holds that word ([RoRivalWords]). Null: the asked word is checked on its own.
+     */
+    lessonWords: (() -> List<String>)? = null,
     load: suspend () -> JudgeSpec,
 ) {
     private val ready: Deferred<NewTakeJudge?> = scope.async(Dispatchers.IO) {
         runCatching { NewTakeJudge(load()) }.onFailure { Log.w(TAG, "no judge spec: $it") }.getOrNull()
     }
     private val scope = scope
+
+    /** The lessons' words, spelt as written: read and built once, when a session starts or on the first word judged. */
+    private val rivals: Deferred<RoRivalWords?> = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+        runCatching { lessonWords?.let { rivalWords(it()) } }.onFailure { Log.w(WORDS_TAG, "no rival words: $it") }.getOrNull()
+    }
 
     /** Set when the model could not load (no model in the APK, an emulator without it): the fast head decides. */
     @Volatile
@@ -103,6 +118,7 @@ class SoundJudge(
     )
 
     fun warmUp() {
+        if (words != null) rivals.start()
         val host = zipa ?: return
         if (zipaOff) return
         scope.launch(Dispatchers.Default) {
@@ -206,7 +222,12 @@ class SoundJudge(
         val bySound = map(result, sound).copy(visual = result.visual, hint = hint, joinedReference = joined, dot = dot, model = modelTag)
         val heardNow = heardWords?.await()
         val check = heardNow?.takeIf { isSentence }?.let { WordMatcher.check(request.text, it) }
-        val judged = byWords(bySound, heardNow, request.text, request.sound.raw, request.level, check) ?: bySound
+        val isWord = request.level == tech.fonia.judge.Level.Word
+        val hearAgain: (suspend (Double) -> Heard?)? = words?.takeIf { isWord }?.let { host ->
+            { warp -> host.hear(take.samples, take.sampleRate, timeoutMs = (2_000 + 400 * seconds).toLong(), warp = warp) }
+        }
+        val rivalWords = if (isWord && heardNow != null) rivals.await() else null
+        val judged = byWords(bySound, heardNow, request.text, request.sound.raw, request.level, check, rivalWords, hearAgain) ?: bySound
         if (heardNow != null && !isSentence) {
             Log.i(
                 WORDS_TAG,
@@ -253,22 +274,63 @@ class SoundJudge(
          * verdict stands (iOS `TakeJudge.byWords`). Capture problems (too loud, too quiet) and takes the heads could not
          * decide keep their own line. Otherwise the sound verdict only stands for a take in which the recogniser heard
          * the words: a cough's burst passes the S check as a hiss, a hum passes for an L. On a retry too: the child can
-         * always go on with „Mai departe”. [check] is the sentence's word check, when one was made.
+         * always go on with „Mai departe”. [check] is the sentence's word check, when one was made. For one word,
+         * [rivals] are the lessons' words that may fit the take better, and [hearAgain] listens to the take again with
+         * the spectrum squeezed.
          */
-        internal fun byWords(
+        internal suspend fun byWords(
             bySound: Judged,
             heard: Heard?,
             text: String,
             sound: String,
             level: Level,
             check: WordsCheck? = heard?.takeIf { level == Level.Sentence }?.let { WordMatcher.check(text, it) },
+            rivals: RoRivalWords? = null,
+            hearAgain: (suspend (warp: Double) -> Heard?)? = null,
         ): Judged? {
             if (heard == null || (level != Level.Word && level != Level.Sentence)) return null
             val judged = bySound.verdict.outcome != Attempt.Outcome.Unclear
-            if (judged && OtherWord.heardNoWord(heard)) return noWord(bySound, text, level)
-            if (level == Level.Sentence) return check?.takeIf { it.abstain == null && it.words.isNotEmpty() }?.let { withWords(bySound, it) }
-            if (judged && !OtherWord.heardAsked(text, sound, heard)) return otherWord(bySound, heard.text, text)
-            return null
+            if (level == Level.Sentence) {
+                if (judged && OtherWord.heardNoWord(heard)) return noWord(bySound, text, level)
+                return check?.takeIf { it.abstain == null && it.words.isNotEmpty() }?.let { withWords(bySound, it) }
+            }
+            if (!judged) return null
+            val found = said(text, sound, heard, rivals, hearAgain)
+            if (found.said) return null
+            if (OtherWord.heardNoWord(heard)) return noWord(bySound, text, level)
+            return otherWord(bySound, found.rival ?: heard.text, text)
+        }
+
+        /** [words] spelt as written, the rivals of the asked word; null without the recogniser's pieces. */
+        internal fun rivalWords(words: List<String>): RoRivalWords? = RoWordLattice.Pieces.bundled?.let { RoRivalWords(words, it) }
+
+        /** Whether the asked word is in the take, and the other word heard instead when one fit better. */
+        private class Found(val said: Boolean, val rival: String?)
+
+        /**
+         * A child's voice sits higher than the voices the recogniser learnt from, so a take it did not find the word in
+         * gets a second listen with the spectrum squeezed ([OtherWord.CHILD_WARP]), held to a stricter bar. A word said
+         * clearly costs one listen.
+         */
+        private suspend fun said(
+            asked: String,
+            sound: String,
+            heard: Heard,
+            rivals: RoRivalWords?,
+            hearAgain: (suspend (warp: Double) -> Heard?)?,
+        ): Found {
+            val first = OtherWord.check(asked, sound, heard, rivals = rivals)
+            if (first.said) return Found(true, null)
+            val again = hearAgain?.invoke(OtherWord.CHILD_WARP) ?: return Found(false, first.rival?.word)
+            val second = OtherWord.check(asked, sound, again, warped = true, rivals = rivals)
+            fun fit(value: Double?) = "%.1f".format(value ?: Double.NEGATIVE_INFINITY)
+            val rivalFits = listOf(first.rival, second.rival).joinToString(" / ") { it?.let { r -> "%.1f".format(r.score) } ?: "-" }
+            Log.i(
+                WORDS_TAG,
+                "asked word fit ${fit(first.score)} (${fit(first.margin)}) / ${fit(second.score)} (${fit(second.margin)}), " +
+                    "rival $rivalFits, second listen heard '${again.text}'",
+            )
+            return Found(second.said, if (second.said) null else (second.rival ?: first.rival)?.word)
         }
 
         /**
@@ -369,7 +431,14 @@ class SoundJudge(
             val words = runCatching { RoAsrHost.create(app) }.onFailure { Log.i(WORDS_TAG, "no word recogniser: $it") }.getOrNull()
             Log.i(WORDS_TAG, if (words != null) "word recogniser in this APK: ${words.version.tag}" else "this APK has no word recogniser")
             if (tech.fonia.features.IS_DEBUG_BUILD && words != null) benchWords(app, scope, words)
-            return SoundJudge(scope, zipa, words) { fromAssets(app.assets) }
+            val content = ContentSource { path ->
+                try {
+                    app.assets.open(path).use { it.readBytes() }
+                } catch (_: java.io.FileNotFoundException) {
+                    null
+                }
+            }
+            return SoundJudge(scope, zipa, words, lessonWords = { FoniaContent.romanianWords(content) }) { fromAssets(app.assets) }
         }
 
         /**

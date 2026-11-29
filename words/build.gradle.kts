@@ -23,6 +23,8 @@ dependencies {
     // run tests with it, and let the app bring `onnxruntime-android` at run time.
     compileOnly(libs.onnxruntime.jvm)
     testImplementation(libs.onnxruntime.jvm)
+    // The lessons' own words, the rivals of the asked word in the word check's tests.
+    testImplementation(project(":core:domain"))
     
     
     testImplementation(kotlin("test"))
