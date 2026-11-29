@@ -43,6 +43,22 @@ class WordsTests {
     }
 
     @Test
+    fun theSecondListenSqueezesTheSpectrum() {
+        val n = 16_000
+        val frames = RoAsrFeatures.frameCount(n)
+        fun features(hz: Double, warp: Double = 1.0) = FloatArray(frames * RoAsrFeatures.BANDS).also { out ->
+            RoAsrFeatures.compute(FloatArray(n) { (0.3 * sin(2 * Math.PI * hz * it / 16000)).toFloat() }, out, warp)
+        }
+        fun peak(out: FloatArray): Int = (0 until RoAsrFeatures.BANDS).maxBy { out[it * frames + frames / 2] }
+        // 1 is the take as recorded.
+        assertTrue(features(3000.0).contentEquals(features(3000.0, warp = 1.0)))
+        // A 3 kHz tone squeezed by 0.82 lands where a tone of 2.46 kHz is.
+        val squeezed = peak(features(3000.0, warp = OtherWord.CHILD_WARP))
+        assertTrue(squeezed < peak(features(3000.0)))
+        assertTrue(abs(squeezed - peak(features(3000.0 * OtherWord.CHILD_WARP))) <= 1, "band $squeezed")
+    }
+
+    @Test
     fun decodesPiecesIntoWordsWithTimes() {
         val vocabulary = RoAsrVocabulary(listOf("<unk>", "▁le", "ul", "▁a", "re"), blank = 5, frameSeconds = 0.08)
         // frames: blank, _le, _le, ul, blank, _a, re, blank
